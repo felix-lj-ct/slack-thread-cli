@@ -1,0 +1,302 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { stdin as input, stdout as output } from 'node:process';
+import { parseSlackUrl } from '../src/parse-url.mjs';
+import { DEFAULT_CONFIG_PATH, loadConfig, saveConfig } from '../src/config.mjs';
+import { SlackClient } from '../src/slack-client.mjs';
+import { collectUserIds, formatThreadAsJson, formatThreadAsText } from '../src/format.mjs';
+import { extractSlackAuthFromCdp, extractSlackAuthFromChrome } from '../src/chrome-extract.mjs';
+
+function printHelp() {
+  console.log(`slack2text — 将 Slack 消息/线程链接转为包含发言人和全部回复的纯文本，并支持回复线程
+
+用法:
+  slack2text login [--profile <name>]           从本机已登录的 Chrome 自动同步 Slack 凭据
+  slack2text login --cdp [port]                 通过 Chrome 调试端口提取（推荐 Windows Chrome 127+）
+  slack2text <slack-url> [选项]                 拉取链接对应的主消息与全部线程回复
+  echo "<slack-url>" | slack2text               从 stdin 管道读取链接
+  slack2text reply <slack-url> -m "<text>"      在指定消息/线程下发送回复
+  echo "<text>" | slack2text reply <slack-url>  从 stdin 读取多行文本并回复到线程
+
+选项:
+  --profile <name>    指定 Chrome Profile 名称/目录/邮箱（用于 login，默认自动扫描）
+  --cdp [port]        连接已开启 --remote-debugging-port 的 Chrome 提取凭据（默认端口 9222）
+  --setup             手动粘贴配置 Slack Token / Cookie（保存到 ${DEFAULT_CONFIG_PATH}）
+  -m, --message <txt> 回复正文（用于 reply；未指定时从 stdin 读取）
+  --broadcast         回复时同时发送到频道（Also send to channel，用于 reply）
+  -o, --out <file>    将结果同时保存到指定文件
+  --json              以 JSON 格式输出
+  -h, --help          显示帮助信息
+
+环境变量（优先于配置文件）:
+  SLACK_TOKEN       xoxc-... / xoxp-... / xoxb-...
+  SLACK_COOKIE      浏览器 d cookie（xoxd-...，使用 xoxc- 时必填）
+`);
+}
+
+export function parseArgs(argv) {
+  const opts = {
+    command: 'fetch',
+    url: null,
+    message: null,
+    broadcast: false,
+    profile: null,
+    cdpPort: null,
+    setup: false,
+    json: false,
+    out: null,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === 'login' && !opts.url && opts.command === 'fetch') {
+      opts.command = 'login';
+    } else if (arg === 'reply' && !opts.url && opts.command === 'fetch') {
+      opts.command = 'reply';
+    } else if (arg === '-m' || arg === '--message') {
+      const next = argv[++i];
+      if (next === undefined) throw new Error(`${arg} 需要指定回复内容`);
+      opts.message = next;
+    } else if (arg === '--broadcast') {
+      opts.broadcast = true;
+    } else if (arg === '--profile') {
+      const next = argv[++i];
+      if (!next) throw new Error(`${arg} 需要指定 Chrome Profile 名称`);
+      opts.profile = next;
+    } else if (arg === '--cdp') {
+      const next = argv[i + 1];
+      if (next && /^\d+$/.test(next)) {
+        opts.cdpPort = Number(next);
+        i++;
+      } else {
+        opts.cdpPort = 9222;
+      }
+    } else if (arg === '--setup') {
+      opts.setup = true;
+    } else if (arg === '--json') {
+      opts.json = true;
+    } else if (arg === '-o' || arg === '--out') {
+      const next = argv[++i];
+      if (!next) throw new Error(`${arg} 需要指定文件路径`);
+      opts.out = next;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`未知选项：${arg}（使用 --help 查看用法）`);
+    } else if (!opts.url) {
+      opts.url = arg;
+    } else {
+      throw new Error(`多余的参数：${arg}`);
+    }
+  }
+
+  return opts;
+}
+
+async function readStdinIfPiped() {
+  if (process.stdin.isTTY) return '';
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8').trim();
+}
+
+async function runLogin(opts) {
+  const result = opts.cdpPort
+    ? await extractSlackAuthFromCdp({ port: opts.cdpPort })
+    : await extractSlackAuthFromChrome({ profileQuery: opts.profile });
+
+  const savedPath = saveConfig({
+    token: result.token,
+    cookie: result.cookie,
+    workspaces: result.workspaces,
+  });
+
+  console.log(`\n✓ Slack 凭据同步成功，已验证并保存到 ${savedPath}`);
+  console.log('已关联工作区：');
+  for (const ws of result.workspaces) {
+    const label = ws.domain ? `${ws.name} (${ws.domain}.slack.com)` : ws.name;
+    const who = ws.user ? ` — 用户: ${ws.user}` : '';
+    console.log(`  - ${label}${who}`);
+  }
+}
+
+async function runSetup() {
+  const rl = readline.createInterface({ input, output });
+  try {
+    console.log('=== slack2text 手动凭据配置 ===');
+    console.log('提示：也可以直接运行 `slack2text login` 从 Chrome 自动同步。\n');
+    const token = (await rl.question('Slack Token (xoxc-/xoxp-/xoxb-): ')).trim();
+    if (!token) {
+      throw new Error('Token 不能为空。');
+    }
+
+    let cookie = '';
+    if (token.startsWith('xoxc-')) {
+      cookie = (await rl.question('浏览器 `d` Cookie (xoxd-...): ')).trim();
+      if (!cookie) {
+        throw new Error('使用 xoxc- Token 时必须提供 `d` Cookie。');
+      }
+    }
+
+    const savedPath = saveConfig({ token, cookie });
+    console.log(`\n✓ 已保存到 ${savedPath}`);
+  } finally {
+    rl.close();
+  }
+}
+
+async function runReply(opts) {
+  if (!opts.url) {
+    throw new Error(
+      '请传入要回复的 Slack 链接。\n' +
+        '用法：slack2text reply "https://<workspace>.slack.com/archives/C01234567/p1712345678123456" -m "回复内容"'
+    );
+  }
+
+  const text = opts.message !== null ? opts.message : await readStdinIfPiped();
+  if (!text || !text.trim()) {
+    throw new Error(
+      '请通过 -m "<text>" 或 stdin 传入回复内容。\n' +
+        '示例：slack2text reply "<slack-url>" -m "已收到，正在处理"'
+    );
+  }
+
+  const parsed = parseSlackUrl(opts.url);
+  const config = loadConfig({ workspace: parsed.workspace });
+  const client = new SlackClient({
+    token: config.token,
+    cookie: config.cookie,
+  });
+
+  const [posted, channelName] = await Promise.all([
+    client.postReply({
+      channel: parsed.channel,
+      threadTs: parsed.threadTs,
+      text,
+      broadcast: opts.broadcast,
+      hasExplicitThreadTs: parsed.hasExplicitThreadTs,
+    }),
+    client.getChannelName(parsed.channel),
+  ]);
+
+  if (opts.json) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ok: true,
+          channel: posted.channel,
+          channelName,
+          threadTs: posted.threadTs,
+          ts: posted.ts,
+          broadcast: posted.broadcast,
+          text: posted.text,
+        },
+        null,
+        2
+      ) + '\n'
+    );
+  } else {
+    const mode = posted.broadcast ? '（已同步到频道）' : '';
+    process.stdout.write(`✓ 已回复到 ${channelName} 线程 ${posted.threadTs}${mode}\n`);
+  }
+}
+
+export async function run(argv = process.argv.slice(2)) {
+  const opts = parseArgs(argv);
+
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  if (opts.command === 'login') {
+    await runLogin(opts);
+    return;
+  }
+
+  if (opts.command === 'reply') {
+    await runReply(opts);
+    return;
+  }
+
+  if (opts.setup) {
+    await runSetup();
+    return;
+  }
+
+  const rawInput = opts.url || (await readStdinIfPiped());
+  if (!rawInput) {
+    throw new Error(
+      '请传入 Slack 链接。\n' +
+        '用法：slack2text "https://<workspace>.slack.com/archives/C01234567/p1712345678123456"'
+    );
+  }
+
+  const parsed = parseSlackUrl(rawInput);
+  const config = loadConfig({ workspace: parsed.workspace });
+
+  const client = new SlackClient({
+    token: config.token,
+    cookie: config.cookie,
+  });
+
+  const messages = await client.fetchThread({
+    channel: parsed.channel,
+    threadTs: parsed.threadTs,
+    hasExplicitThreadTs: parsed.hasExplicitThreadTs,
+  });
+
+  if (messages.length === 0) {
+    throw new Error('该链接下未获取到任何消息。');
+  }
+
+  const userIds = collectUserIds(messages);
+  const [userMap, channelName] = await Promise.all([
+    client.resolveUsers(userIds),
+    client.getChannelName(parsed.channel),
+  ]);
+
+  const formatter = opts.json ? formatThreadAsJson : formatThreadAsText;
+  const formatted = formatter({
+    messages,
+    userMap,
+    channelName,
+    rawUrl: parsed.rawUrl,
+  });
+
+  if (opts.out) {
+    fs.writeFileSync(opts.out, formatted, 'utf8');
+  }
+
+  process.stdout.write(formatted);
+
+  const suffix = opts.out ? `（已保存到 ${opts.out}）` : '';
+  process.stderr.write(`✓ 已抓取 ${messages.length} 条消息${suffix}\n`);
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    const argvPath = fs.realpathSync(process.argv[1]);
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    if (process.platform === 'win32') {
+      return path.resolve(argvPath).toLowerCase() === path.resolve(selfPath).toLowerCase();
+    }
+    return argvPath === selfPath;
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  run().catch((err) => {
+    process.stderr.write(`错误：${err.message}\n`);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,20 @@
+{
+  "name": "slack-thread-cli",
+  "version": "0.2.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-dependency CLI & AI Agent Skill to read and reply to Slack threads across multiple workspaces using your local Chrome session",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/felix-lj-ct/slack-thread-cli.git"
+  },
+  "bin": {
+    "slack2text": "./bin/slack2text.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}
