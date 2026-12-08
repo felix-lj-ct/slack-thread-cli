@@ -64,14 +64,21 @@ slack2text --help
 
 #### macOS 登录步骤
 
-1. 在 **Google Chrome**（你的工作账号 Profile）中打开 `https://app.slack.com/client`，确保已登录并进入目标工作区（多工作区场景下在 Chrome 中登录全部需要访问的工作区）。
-2. 在终端运行：
+1. 在终端直接运行：
    ```bash
    slack2text login
+   # 指定目标链接或工作区（未登录时直达该工作区登录页）：
+   slack2text login "https://your-workspace.slack.com/archives/C01234567/p1712345678123456"
    # 如果 Chrome 有多个账号 Profile，可以按名称、目录或邮箱指定：
    slack2text login --profile "Profile 1"
+   # 非交互 / Agent 场景：未登录时打开平常的 Chrome 登录页后立即返回，不阻塞等待
+   slack2text login "https://your-workspace.slack.com/..." --open
    ```
-3. 首次运行可能弹出 macOS 钥匙串授权（读取 `Chrome Safe Storage`），点「允许」即可。
+2. **自动引导登录**：
+   - 如果 Chrome 里已经登录了目标工作区，会直接提取并校验同步；
+   - 如果尚未登录或会话已过期，CLI 会自动用你平常的 **Google Chrome**（保留原有 Profile / 公司 SSO）打开对应工作区的登录页并在终端等待；你在 Chrome 完成登录进入频道列表后，CLI 会自动检测并完成同步（也可按回车立即检测）。
+   - 支持 **Enterprise Grid**：即使链接使用子工作区域名（如 `team.slack.com`），而组织认证域名为 `org.enterprise.slack.com`，也会自动校验频道可达性并建立域名别名映射。
+3. 首次运行可能弹出 macOS 钥匙串授权（读取 `Chrome Safe Storage`），点「允许」或「始终允许」即可。
 4. 看到 `✓ Slack 凭据同步成功` 和工作区列表即完成。
 
 #### Windows 登录步骤
@@ -123,11 +130,11 @@ slack2text --setup
   $env:SLACK_COOKIE = "xoxd-..."
   ```
 
-#### 会话过期如何处理
+#### 会话过期或未登录如何处理
 
-如果某天拉取时提示 `Slack 认证失败（invalid_auth / token_expired）`：
-1. 在 Chrome 中打开 Slack 网页版确认处于已登录状态；
-2. 重新运行一次 `slack2text login`（Windows 新版 Chrome 用 `slack2text login --cdp`）即可刷新。
+- **交互式终端中**：直接运行 `slack2text "<url>"` 或 `slack2text reply "<url>" ...` 时，如果检测到未配置凭据或会话过期（`invalid_auth` / `token_expired`），会自动从本机 Chrome 同步；若 Chrome 中也未登录，会自动用你平常的 Chrome 打开目标工作区登录页并等待登录完成后自动重试原命令（可加 `--no-browser` 关闭自动打开浏览器）。
+- **非交互 / Agent 场景**：先执行 `slack2text login "<url>" --open`（若未登录会自动在 Chrome 打开登录页并立即返回登录链接），等用户在 Chrome 登录后再执行 `slack2text login "<url>"` 并重试原命令。
+- **Windows 新版 Chrome**：若遇到 `v20` 加密限制，使用 `slack2text login --cdp` 刷新。
 
 ---
 
@@ -278,14 +285,21 @@ No Slack App setup is needed. Credentials are verified via `auth.test` and saved
 
 #### macOS
 
-1. Open `https://app.slack.com/client` in **Google Chrome** and sign in to your target workspace(s).
-2. Run:
+1. Run in your terminal:
    ```bash
    slack2text login
+   # Or target a specific Slack URL/workspace directly:
+   slack2text login "https://your-workspace.slack.com/archives/C01234567/p1712345678123456"
    # Target a specific Chrome profile by name, directory, or email:
    slack2text login --profile "Profile 1"
+   # Non-interactive / AI Agent mode: open Chrome login page and return immediately
+   slack2text login "https://your-workspace.slack.com/..." --open
    ```
-3. On first run, click **Allow** if macOS prompts for Keychain access to `Chrome Safe Storage`.
+2. **Guided login**:
+   - If Chrome already has a valid session for the workspace, credentials sync immediately.
+   - If not signed in or expired, the CLI opens the workspace login URL in your **regular Google Chrome** (preserving your usual profile/SSO) and polls until sign-in completes (or press Enter to check immediately).
+   - **Enterprise Grid** sub-workspace hostnames (e.g. `team.slack.com` under `org.enterprise.slack.com`) are automatically verified and saved as workspace aliases.
+3. On first run, click **Allow** (or **Always Allow**) if macOS prompts for Keychain access to `Chrome Safe Storage`.
 
 #### Windows
 
@@ -320,7 +334,10 @@ Or set environment variables (which take precedence over the config file):
 - `SLACK_TOKEN` (`xoxp-...`, `xoxb-...`, or `xoxc-...`)
 - `SLACK_COOKIE` (`xoxd-...`, required when using `xoxc-`)
 
-When a session expires (`invalid_auth` / `token_expired`), make sure Slack is still logged in inside Chrome and re-run `slack2text login` (or `slack2text login --cdp` on Windows).
+When credentials are missing or expired (`invalid_auth` / `token_expired`):
+- **Interactive terminal**: running `slack2text "<url>"` or `slack2text reply` automatically syncs from Chrome, opens the target workspace login page in your normal Chrome if needed, waits for sign-in, and retries the original command (pass `--no-browser` to disable).
+- **Non-interactive / AI Agent**: run `slack2text login "<url>" --open` to open the login page and return the URL immediately, then re-run `slack2text login "<url>"` after the user signs in.
+- **Windows Chrome 127+**: use `slack2text login --cdp` if `v20` App-Bound Encryption blocks disk decryption.
 
 ---
 

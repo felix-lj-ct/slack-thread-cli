@@ -6,18 +6,23 @@ Credentials are validated via `auth.test` and stored locally (never printed to s
 - **macOS**: `~/.config/slack-thread-text/config.json` (mode `600`)
 - **Windows**: `%APPDATA%\slack-thread-text\config.json`
 
-## macOS: Sync From Chrome
+## macOS: Guided Sync From Chrome (Default)
 
-1. Ensure the target Slack workspace is logged in at `https://app.slack.com/client` in Google Chrome.
-2. Run:
+1. Run `login` with `--open` and pass the user's Slack link (so it targets the exact workspace):
    ```bash
-   node "<skill-dir>/scripts/slack2text.mjs" login
+   node "<skill-dir>/scripts/slack2text.mjs" login "<slack-url>" --open
    ```
-   If Chrome has multiple profiles, target the work profile by name, directory, or email:
+   - If Chrome already has a valid session for that workspace, this succeeds immediately and you can retry fetching the thread right away.
+   - If the workspace is not logged in or the session expired, `--open` automatically opens the exact workspace login URL (e.g. `https://<workspace>.slack.com` or `https://app.slack.com/client`) in the user's **regular Google Chrome profile** and returns immediately without hanging.
+   - If Chrome has multiple profiles, you can add `--profile "Profile 1"` (by name, directory, or email).
+2. If `--open` reports that login is required:
+   - Inform the user that the Slack login page has been opened in their regular Google Chrome (also include the login URL from the CLI output so they can click it if needed).
+   - Ask them to sign in to the workspace until they can see the channel list, then let you know.
+   - Remind them that on first sync, macOS may show a Keychain prompt for `Chrome Safe Storage` — click **Allow** (or **Always Allow**).
+3. After the user confirms they have signed in, run sync again and retry the original command:
    ```bash
-   node "<skill-dir>/scripts/slack2text.mjs" login --profile "Profile 1"
+   node "<skill-dir>/scripts/slack2text.mjs" login "<slack-url>"
    ```
-3. On first run, macOS may prompt for Keychain access to `Chrome Safe Storage` — ask the user to click **Allow**.
 
 ## Windows: Sync From Chrome
 

@@ -34,7 +34,7 @@ Fetch a Slack parent message and its full thread replies — or reply to a Slack
    - `https://app.slack.com/client/<TEAM>/<CHANNEL>/thread/<PARENT_CHANNEL>-<ts>`
 
 2. **Handle errors only when encountered**:
-   - Missing credentials or `invalid_auth` / `not_authed` / `token_revoked` / `token_expired`: read `references/auth.md` and follow the platform-specific login flow (`login`, `login --profile`, `login --cdp`, or `--setup`), then retry.
+   - Missing credentials or `invalid_auth` / `not_authed` / `token_revoked` / `token_expired`: read `references/auth.md` and run `node "<skill-dir>/scripts/slack2text.mjs" login "<slack-url>" --open` first. If Chrome already has a valid session it syncs immediately; otherwise it opens the workspace login page in the user's normal Chrome profile and returns the login URL so you can guide the user to sign in, then re-run `login` and retry.
    - `channel_not_found`: inform the user that the current token lacks access to that private channel/DM (or needs a user session instead of a bot token).
    - `thread_not_found`: ask the user to re-copy the message link via **Copy link** in Slack.
 

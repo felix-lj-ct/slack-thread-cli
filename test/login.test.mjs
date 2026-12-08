@@ -5,14 +5,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  buildSlackLoginUrl,
   decryptChromeCookieValue,
   decryptWindowsChromeCookieValue,
+  extractSlackAuthWithGuidedLogin,
   getDefaultChromeUserDataDir,
+  matchesWorkspace,
   resolveCookiesDbPath,
   scanXoxcTokensFromProfile,
 } from '../src/chrome-extract.mjs';
-import { getDefaultConfigDir, loadConfig, saveConfig } from '../src/config.mjs';
+import { getDefaultConfigDir, loadConfig, mergeWorkspaces, saveConfig } from '../src/config.mjs';
 import { parseSlackUrl } from '../src/parse-url.mjs';
+import { SlackClient, isSlackAuthError } from '../src/slack-client.mjs';
 
 test('decryptChromeCookieValue decrypts macOS Chromium >=130 v10 cookie with host_key hash prefix', () => {
   const password = 'test-chrome-password';
@@ -125,4 +129,122 @@ test('parseSlackUrl preserves enterprise workspace host and matches config', () 
   assert.equal(loaded.cookie, 'd=xoxd-acme');
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('buildSlackLoginUrl and matchesWorkspace handle workspace and enterprise hosts', () => {
+  assert.equal(buildSlackLoginUrl(null), 'https://app.slack.com/client');
+  assert.equal(buildSlackLoginUrl('team-b'), 'https://team-b.slack.com');
+  assert.equal(buildSlackLoginUrl('acme.enterprise'), 'https://acme.enterprise.slack.com');
+  assert.equal(buildSlackLoginUrl('https://team-b.slack.com/'), 'https://team-b.slack.com');
+  assert.equal(matchesWorkspace({ domain: 'team-b', name: 'Team B' }, 'team-b'), true);
+  assert.equal(matchesWorkspace({ domain: 'team-a', name: 'Team A' }, 'team-b'), false);
+});
+
+test('extractSlackAuthWithGuidedLogin opens Chrome login URL and polls until valid', async () => {
+  const opened = [];
+  const statuses = [];
+  let attempts = 0;
+
+  const result = await extractSlackAuthWithGuidedLogin({
+    targetWorkspace: 'team-b',
+    profileQuery: 'Profile 1',
+    waitForLogin: true,
+    pollIntervalMs: 10,
+    timeoutMs: 2000,
+    onStatus: (msg) => statuses.push(msg),
+    openUrlImpl: (url, opts) => {
+      opened.push({ url, opts });
+      return { opened: true };
+    },
+    extractImpl: async ({ cachedSecrets, skipPairs }) => {
+      attempts++;
+      assert.ok(cachedSecrets && typeof cachedSecrets === 'object');
+      assert.ok(skipPairs instanceof Set);
+      if (attempts < 3) {
+        const err = new Error('not logged in');
+        err.code = attempts === 1 ? 'NO_SLACK_SESSION' : 'AUTH_EXPIRED';
+        err.profiles = [{ dir: 'Profile 1', name: 'Work' }];
+        throw err;
+      }
+      return {
+        token: 'xoxc-fresh',
+        cookie: 'xoxd-fresh',
+        workspaces: [{ id: 'T2', name: 'Team B', domain: 'team-b', token: 'xoxc-fresh', cookie: 'xoxd-fresh' }],
+      };
+    },
+  });
+
+  assert.equal(attempts, 3);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, 'https://team-b.slack.com');
+  assert.equal(opened[0].opts.profileDir, 'Profile 1');
+  assert.equal(result.token, 'xoxc-fresh');
+  assert.ok(statuses.some((s) => s.includes('https://team-b.slack.com')));
+});
+
+test('extractSlackAuthWithGuidedLogin with openBrowser=true & waitForLogin=false opens Chrome and returns LOGIN_REQUIRED immediately', async () => {
+  const opened = [];
+  await assert.rejects(
+    () =>
+      extractSlackAuthWithGuidedLogin({
+        targetWorkspace: 'team-c',
+        openBrowser: true,
+        waitForLogin: false,
+        openUrlImpl: (url, opts) => {
+          opened.push({ url, opts });
+          return { opened: true };
+        },
+        extractImpl: async () => {
+          const err = new Error('no session');
+          err.code = 'NO_SLACK_SESSION';
+          throw err;
+        },
+      }),
+    (err) =>
+      err.code === 'LOGIN_REQUIRED' &&
+      err.loginUrl === 'https://team-c.slack.com' &&
+      err.openedInChrome === true
+  );
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, 'https://team-c.slack.com');
+});
+
+test('mergeWorkspaces and saveConfig(mergeExisting) preserve other workspaces', () => {
+  const merged = mergeWorkspaces(
+    [{ id: 'T1', domain: 'team-a', token: 'xoxc-a', cookie: 'xoxd-a' }],
+    [{ id: 'T2', domain: 'team-b', token: 'xoxc-b', cookie: 'xoxd-b' }]
+  );
+  assert.equal(merged.length, 2);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-merge-'));
+  const cfgPath = path.join(tmpDir, 'config.json');
+  saveConfig({
+    token: 'xoxc-a',
+    cookie: 'xoxd-a',
+    workspaces: [{ id: 'T1', domain: 'team-a', token: 'xoxc-a', cookie: 'xoxd-a' }],
+    configPath: cfgPath,
+  });
+  saveConfig({
+    token: 'xoxc-b',
+    cookie: 'xoxd-b',
+    workspaces: [{ id: 'T2', domain: 'team-b', token: 'xoxc-b', cookie: 'xoxd-b' }],
+    mergeExisting: true,
+    configPath: cfgPath,
+  });
+
+  assert.equal(loadConfig({ env: {}, configPath: cfgPath, workspace: 'team-a' }).token, 'xoxc-a');
+  assert.equal(loadConfig({ env: {}, configPath: cfgPath, workspace: 'team-b' }).token, 'xoxc-b');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('SlackClient marks auth errors so CLI can trigger auto recovery', async () => {
+  const client = new SlackClient({
+    token: 'xoxc-expired',
+    cookie: 'd=xoxd-expired',
+    fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: 'token_expired' })),
+  });
+  await assert.rejects(
+    () => client.call('auth.test'),
+    (err) => isSlackAuthError(err) && err.code === 'token_expired'
+  );
 });

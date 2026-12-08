@@ -1,5 +1,26 @@
 const SLACK_API_BASE = 'https://slack.com/api';
 
+export const SLACK_AUTH_ERROR_CODES = new Set([
+  'invalid_auth',
+  'not_authed',
+  'token_revoked',
+  'token_expired',
+]);
+
+export function isSlackAuthError(err) {
+  return Boolean(err && (err.isAuthError || SLACK_AUTH_ERROR_CODES.has(err.code)));
+}
+
+function createSlackApiError(method, errorCode, neededScope) {
+  const err = new Error(formatSlackApiError(method, errorCode, neededScope));
+  err.code = errorCode;
+  err.method = method;
+  if (SLACK_AUTH_ERROR_CODES.has(errorCode)) {
+    err.isAuthError = true;
+  }
+  return err;
+}
+
 function formatSlackApiError(method, errorCode, neededScope) {
   switch (errorCode) {
     case 'invalid_auth':
@@ -68,7 +89,7 @@ export class SlackClient {
 
     const data = await res.json();
     if (!data.ok) {
-      throw new Error(formatSlackApiError(method, data.error, data.needed));
+      throw createSlackApiError(method, data.error, data.needed);
     }
     return data;
   }
@@ -102,7 +123,7 @@ export class SlackClient {
 
     const data = await res.json();
     if (!data.ok) {
-      throw new Error(formatSlackApiError(method, data.error, data.needed));
+      throw createSlackApiError(method, data.error, data.needed);
     }
     return data;
   }

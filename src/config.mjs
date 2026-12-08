@@ -27,9 +27,8 @@ export function authSetupHelp(configPath = DEFAULT_CONFIG_PATH) {
     '缺少 Slack 认证凭据，请任选以下一种方式配置：',
     '',
     '方式 A（推荐 — 从本机 Chrome 自动同步登录态）：',
-    '  1. 在 Google Chrome 中打开并登录你的 Slack 工作区网页版',
-    '  2. 运行 `slack2text login`（可加 `--profile "Profile 1"` 指定工作账号）',
-    '  后续会话过期时，在 Chrome 重新登录后再跑一次 `slack2text login` 即可。',
+    '  直接运行 `slack2text login`（可加 `<slack-url>` 指定工作区，或 `--profile "Profile 1"` 指定 Chrome Profile）。',
+    '  如果 Chrome 中尚未登录或会话已过期，会自动用你平常的 Chrome 打开 Slack 登录页并等待你登录完成后同步。',
     '',
     '方式 B（手动配置官方 Slack App Token 或 xoxc）：',
     '  运行 `slack2text --setup`，或设置环境变量：',
@@ -46,9 +45,13 @@ export function pickCredentialsForWorkspace(fileConfig, workspace) {
       if (!w || typeof w.token !== 'string') return false;
       const dom = (w.domain || '').toLowerCase();
       const name = (w.name || '').toLowerCase();
+      const aliases = Array.isArray(w.aliases)
+        ? w.aliases.map((a) => String(a).toLowerCase())
+        : [];
       return (
         dom === target ||
         name === target ||
+        aliases.includes(target) ||
         (dom && target.startsWith(`${dom}.`)) ||
         (dom && dom.startsWith(`${target}.`))
       );
@@ -86,33 +89,84 @@ export function loadConfig({
   const cookie = normalizeCookie(rawCookie);
 
   if (!token) {
-    throw new Error(authSetupHelp(configPath));
+    const err = new Error(authSetupHelp(configPath));
+    err.code = 'MISSING_AUTH';
+    err.isAuthError = true;
+    throw err;
   }
 
   if (token.startsWith('xoxc-') && !cookie) {
-    throw new Error(
+    const err = new Error(
       '检测到 xoxc- Token，但缺少浏览器 `d` Cookie（xoxd-...）。\n' +
         '请运行 `slack2text login` 重新同步，或设置环境变量 `SLACK_COOKIE="xoxd-..."`。'
     );
+    err.code = 'MISSING_COOKIE';
+    err.isAuthError = true;
+    throw err;
   }
 
   return { token, cookie, configPath };
+}
+
+export function mergeWorkspaces(existing = [], incoming = []) {
+  const byKey = new Map();
+  const makeKey = (w) => {
+    if (!w) return '';
+    if (w.id) return `id:${w.id}`;
+    if (w.domain) return `dom:${w.domain.toLowerCase()}`;
+    return `tok:${w.token || ''}`;
+  };
+
+  for (const w of existing) {
+    if (w && typeof w.token === 'string') {
+      byKey.set(makeKey(w), w);
+    }
+  }
+  for (const w of incoming) {
+    if (w && typeof w.token === 'string') {
+      const k = makeKey(w);
+      const prev = byKey.get(k);
+      const mergedAliases = [
+        ...new Set([...(prev?.aliases || []), ...(w.aliases || [])]),
+      ];
+      byKey.set(k, mergedAliases.length > 0 ? { ...w, aliases: mergedAliases } : w);
+    }
+  }
+  return [...byKey.values()];
 }
 
 export function saveConfig({
   token,
   cookie,
   workspaces,
+  mergeExisting = false,
   configPath = DEFAULT_CONFIG_PATH,
 }) {
   const dir = path.dirname(configPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+  let existingWorkspaces = [];
+  if (mergeExisting && fs.existsSync(configPath)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      if (Array.isArray(prev.workspaces)) {
+        existingWorkspaces = prev.workspaces;
+      }
+    } catch {
+      // ignore corrupted previous config
+    }
+  }
+
   const data = { token: token.trim() };
   if (cookie && cookie.trim()) {
     data.cookie = cookie.trim();
   }
-  if (Array.isArray(workspaces) && workspaces.length > 0) {
-    data.workspaces = workspaces;
+  const finalWorkspaces =
+    mergeExisting && Array.isArray(workspaces)
+      ? mergeWorkspaces(existingWorkspaces, workspaces)
+      : workspaces;
+  if (Array.isArray(finalWorkspaces) && finalWorkspaces.length > 0) {
+    data.workspaces = finalWorkspaces;
   }
   fs.writeFileSync(configPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
   try {

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -279,11 +279,103 @@ function domainFromSlackUrl(urlStr) {
   }
 }
 
-async function verifyTokenCookiePairs(pairs, meta = {}) {
+export function buildSlackLoginUrl(workspace = null) {
+  if (workspace && typeof workspace === 'string') {
+    const clean = workspace.trim().replace(/^https?:\/\//i, '').replace(/\.slack\.com\/?$/i, '');
+    if (clean && /^[a-z0-9.-]+$/i.test(clean) && clean.toLowerCase() !== 'app') {
+      return `https://${clean}.slack.com`;
+    }
+  }
+  return 'https://app.slack.com/client';
+}
+
+export function matchesWorkspace(ws, targetWorkspace) {
+  if (!targetWorkspace) return true;
+  if (!ws) return false;
+  const target = targetWorkspace.toLowerCase();
+  const dom = (ws.domain || '').toLowerCase();
+  const name = (ws.name || '').toLowerCase();
+  const aliases = Array.isArray(ws.aliases)
+    ? ws.aliases.map((a) => String(a).toLowerCase())
+    : [];
+  return (
+    dom === target ||
+    name === target ||
+    aliases.includes(target) ||
+    (dom && target.startsWith(`${dom}.`)) ||
+    (dom && dom.startsWith(`${target}.`))
+  );
+}
+
+export function isEnterpriseGridWorkspace(ws) {
+  if (!ws) return false;
+  const id = String(ws.id || '');
+  const dom = String(ws.domain || '').toLowerCase();
+  return id.startsWith('E') || dom.endsWith('.enterprise');
+}
+
+export function findWindowsChromeExe(env = process.env) {
+  const candidates = [
+    env.PROGRAMFILES && path.join(env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    env['PROGRAMFILES(X86)'] &&
+      path.join(env['PROGRAMFILES(X86)'], 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ].filter(Boolean);
+  for (const exe of candidates) {
+    if (fs.existsSync(exe)) return exe;
+  }
+  return null;
+}
+
+export function openUrlInChrome(url, { profileDir = null, platform = process.platform, env = process.env } = {}) {
+  try {
+    if (platform === 'darwin') {
+      const chromeBin = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+      if (profileDir && fs.existsSync(chromeBin)) {
+        const child = spawn(chromeBin, [`--profile-directory=${profileDir}`, url], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+        return { opened: true };
+      }
+      const child = spawn('open', ['-a', 'Google Chrome', url], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return { opened: true };
+    }
+
+    if (platform === 'win32') {
+      const chromeExe = findWindowsChromeExe(env);
+      if (chromeExe) {
+        const args = [];
+        if (profileDir) args.push(`--profile-directory=${profileDir}`);
+        args.push(url);
+        const child = spawn(chromeExe, args, { detached: true, stdio: 'ignore' });
+        child.unref();
+        return { opened: true };
+      }
+      const child = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
+      child.unref();
+      return { opened: true };
+    }
+
+    return { opened: false, error: `unsupported platform: ${platform}` };
+  } catch (err) {
+    return { opened: false, error: err.message };
+  }
+}
+
+async function verifyTokenCookiePairs(pairs, meta = {}, { skipPairs = null } = {}) {
   const verified = [];
   const seenTeamIds = new Set();
 
   for (const { token, dCookie } of pairs) {
+    const pairKey = `${token}|${dCookie}`;
+    if (skipPairs && skipPairs.has(pairKey)) continue;
+
     try {
       const client = new SlackClient({
         token,
@@ -305,7 +397,7 @@ async function verifyTokenCookiePairs(pairs, meta = {}) {
         ...meta,
       });
     } catch {
-      // Expired or mismatched pair
+      if (skipPairs) skipPairs.add(pairKey);
     }
   }
 
@@ -473,19 +565,32 @@ export async function extractSlackAuthFromCdp({
 export async function extractSlackAuthFromChrome({
   userDataDir = DEFAULT_CHROME_USER_DATA_DIR,
   profileQuery = null,
+  targetWorkspace = null,
+  targetChannel = null,
   platform = process.platform,
+  cachedSecrets = null,
+  skipPairs = null,
+  quiet = false,
   onStatus = (msg) => process.stderr.write(`${msg}\n`),
 } = {}) {
+  const emit = (msg) => {
+    if (!quiet && onStatus) onStatus(msg);
+  };
+
   if (platform !== 'darwin' && platform !== 'win32') {
-    throw new Error(
+    const err = new Error(
       `自动读取本地 Chrome Cookie 仅支持 macOS 和 Windows（当前：${platform}）。\n` +
         '请使用 `slack2text login --cdp` 或 `slack2text --setup`。'
     );
+    err.code = 'UNSUPPORTED_PLATFORM';
+    throw err;
   }
 
   const allProfiles = listChromeProfiles(userDataDir);
   if (allProfiles.length === 0) {
-    throw new Error(`未找到 Chrome 配置文件目录（${userDataDir}）。`);
+    const err = new Error(`未找到 Chrome 配置文件目录（${userDataDir}）。`);
+    err.code = 'NO_CHROME_PROFILES';
+    throw err;
   }
 
   let profiles = allProfiles;
@@ -501,7 +606,9 @@ export async function extractSlackAuthFromChrome({
       const available = allProfiles
         .map((p) => `${p.dir} (${p.name}${p.user ? ` / ${p.user}` : ''})`)
         .join(', ');
-      throw new Error(`未找到匹配的 Chrome Profile「${profileQuery}」。可用：${available}`);
+      const err = new Error(`未找到匹配的 Chrome Profile「${profileQuery}」。可用：${available}`);
+      err.code = 'PROFILE_NOT_FOUND';
+      throw err;
     }
   }
 
@@ -513,21 +620,29 @@ export async function extractSlackAuthFromChrome({
     .filter((item) => item.tokens.length > 0);
 
   if (candidates.length === 0) {
-    throw new Error(
+    const loginUrl = buildSlackLoginUrl(targetWorkspace);
+    const err = new Error(
       '在 Chrome 中未找到已登录的 Slack 会话。\n' +
-        '请先在 Google Chrome 中打开并登录你的 Slack 工作区网页版，然后再运行 `slack2text login`。'
+        `请先在 Google Chrome 中打开 ${loginUrl} 完成登录，然后再运行 \`slack2text login\`。`
     );
+    err.code = 'NO_SLACK_SESSION';
+    err.profiles = profiles;
+    throw err;
   }
 
-  let macPassword = null;
-  let winMasterKey = null;
+  let macPassword = cachedSecrets?.macPassword || null;
+  let winMasterKey = cachedSecrets?.winMasterKey || null;
 
   if (platform === 'darwin') {
-    onStatus('正在从 macOS 钥匙串读取 Chrome 解密密钥（如弹出授权提示请点「允许」）...');
-    macPassword = getMacChromeSafeStoragePassword();
-  } else {
-    onStatus('正在通过 Windows DPAPI 读取 Chrome 解密密钥...');
+    if (!macPassword) {
+      emit('正在从 macOS 钥匙串读取 Chrome 解密密钥（如弹出授权提示请点「允许」或「始终允许」）...');
+      macPassword = getMacChromeSafeStoragePassword();
+      if (cachedSecrets) cachedSecrets.macPassword = macPassword;
+    }
+  } else if (!winMasterKey) {
+    emit('正在通过 Windows DPAPI 读取 Chrome 解密密钥...');
     winMasterKey = getWindowsChromeMasterKey(userDataDir);
+    if (cachedSecrets) cachedSecrets.winMasterKey = winMasterKey;
   }
 
   const verified = [];
@@ -545,16 +660,19 @@ export async function extractSlackAuthFromChrome({
     if (locked) sawLocked = true;
     if (cookies.length === 0) continue;
 
-    onStatus(`正在校验 Chrome「${profile.name}」中的 ${tokens.length} 个 Slack 凭据...`);
-
     const pairs = [];
     for (const dCookie of cookies) {
       for (const token of tokens) {
-        pairs.push({ token, dCookie });
+        if (!skipPairs || !skipPairs.has(`${token}|${dCookie}`)) {
+          pairs.push({ token, dCookie });
+        }
       }
     }
+    if (pairs.length === 0) continue;
 
-    const found = await verifyTokenCookiePairs(pairs, { chromeProfile: profile.dir });
+    emit(`正在校验 Chrome「${profile.name}」中的 ${pairs.length} 组 Slack 凭据...`);
+
+    const found = await verifyTokenCookiePairs(pairs, { chromeProfile: profile.dir }, { skipPairs });
     for (const item of found) {
       const key = `${item.id}:${item.url}`;
       if (!seenTeamIds.has(key)) {
@@ -569,7 +687,7 @@ export async function extractSlackAuthFromChrome({
       const reason = sawAppBound
         ? '当前 Windows 版 Chrome 启用了 App-Bound Encryption (v20)，不允许外部程序直接解密 Cookie 文件。'
         : 'Chrome 正在运行并锁定了 Cookie 数据库文件。';
-      throw new Error(
+      const err = new Error(
         `${reason}\n` +
           '请改用 CDP 模式一键提取（完全兼容 Windows Chrome 最新版）：\n' +
           '  1. 完全关闭所有 Chrome 窗口\n' +
@@ -578,17 +696,213 @@ export async function extractSlackAuthFromChrome({
           '  3. 确认页面进入你的 Slack 工作区后，在终端运行：\n' +
           '     slack2text login --cdp'
       );
+      err.code = 'APP_BOUND_OR_LOCKED';
+      throw err;
     }
 
-    throw new Error(
+    const loginUrl = buildSlackLoginUrl(targetWorkspace);
+    const err = new Error(
       '在 Chrome 中找到了 Slack 记录，但登录态已过期或校验未通过。\n' +
-        '请在 Chrome 中刷新你的 Slack 工作区页面确认已登录，再重新运行 `slack2text login`。'
+        `请在 Chrome 中打开 ${loginUrl} 确认已登录，再重新运行 \`slack2text login\`。`
     );
+    err.code = 'AUTH_EXPIRED';
+    err.profiles = profiles;
+    throw err;
   }
 
+  if (targetWorkspace && !verified.some((ws) => matchesWorkspace(ws, targetWorkspace))) {
+    // Enterprise Grid tokens report the org domain (e.g. org.enterprise.slack.com) in auth.test,
+    // while copied links may use a sub-workspace hostname (e.g. team.slack.com).
+    let gridMatched = false;
+    for (const ws of verified) {
+      if (!isEnterpriseGridWorkspace(ws)) continue;
+      if (targetChannel) {
+        try {
+          const client = new SlackClient({
+            token: ws.token,
+            cookie: normalizeCookie(ws.cookie),
+          });
+          await client.call('conversations.info', { channel: targetChannel });
+          ws.aliases = [...new Set([...(ws.aliases || []), targetWorkspace.toLowerCase()])];
+          gridMatched = true;
+          break;
+        } catch {
+          // This Enterprise Grid org cannot access targetChannel
+        }
+      } else {
+        gridMatched = true;
+      }
+    }
+
+    if (!gridMatched) {
+      const loginUrl = buildSlackLoginUrl(targetWorkspace);
+      const err = new Error(
+        `已同步其他工作区，但尚未检测到目标工作区「${targetWorkspace}」的登录态。\n` +
+          `请在 Chrome 中打开 ${loginUrl} 完成登录，再重新运行 \`slack2text login\`。`
+      );
+      err.code = 'MISSING_TARGET_WORKSPACE';
+      err.verified = verified;
+      err.profiles = profiles;
+      throw err;
+    }
+  }
+
+  const ordered = targetWorkspace
+    ? [
+        ...verified.filter((ws) => matchesWorkspace(ws, targetWorkspace)),
+        ...verified.filter((ws) => !matchesWorkspace(ws, targetWorkspace)),
+      ]
+    : verified;
+
   return {
-    token: verified[0].token,
-    cookie: verified[0].cookie,
-    workspaces: verified,
+    token: ordered[0].token,
+    cookie: ordered[0].cookie,
+    workspaces: ordered,
   };
+}
+
+/**
+ * Guided Chrome login flow:
+ * 1. First tries to extract an already-valid session from Chrome disk.
+ * 2. If missing/expired:
+ *    - When openBrowser=true and waitForLogin=false (e.g. `login --open`, ideal for AI Agents):
+ *      opens the Slack login URL in the user's normal Chrome browser and returns immediately
+ *      with a LOGIN_REQUIRED error containing the login URL.
+ *    - When waitForLogin=true (interactive terminal):
+ *      opens the Slack login URL in the user's normal Chrome browser and polls Chrome disk
+ *      until the user completes login and the new session passes `auth.test`.
+ */
+export async function extractSlackAuthWithGuidedLogin({
+  userDataDir = DEFAULT_CHROME_USER_DATA_DIR,
+  profileQuery = null,
+  targetWorkspace = null,
+  targetChannel = null,
+  platform = process.platform,
+  openBrowser = Boolean(process.stdin.isTTY),
+  waitForLogin = Boolean(process.stdin.isTTY),
+  pollIntervalMs = 2500,
+  timeoutMs = 5 * 60 * 1000,
+  openUrlImpl = openUrlInChrome,
+  extractImpl = extractSlackAuthFromChrome,
+  onStatus = (msg) => process.stderr.write(`${msg}\n`),
+} = {}) {
+  const cachedSecrets = {};
+  const skipPairs = new Set();
+
+  let firstErr;
+  try {
+    return await extractImpl({
+      userDataDir,
+      profileQuery,
+      targetWorkspace,
+      targetChannel,
+      platform,
+      cachedSecrets,
+      skipPairs,
+      onStatus,
+    });
+  } catch (err) {
+    firstErr = err;
+  }
+
+  const recoverableCodes = new Set([
+    'NO_SLACK_SESSION',
+    'AUTH_EXPIRED',
+    'MISSING_TARGET_WORKSPACE',
+  ]);
+  if ((!openBrowser && !waitForLogin) || !recoverableCodes.has(firstErr.code)) {
+    throw firstErr;
+  }
+
+  const loginUrl = buildSlackLoginUrl(targetWorkspace);
+  const matchedProfiles = Array.isArray(firstErr.profiles) ? firstErr.profiles : [];
+  const profileDir =
+    profileQuery && matchedProfiles.length === 1 ? matchedProfiles[0].dir : null;
+
+  const openRes = openUrlImpl(loginUrl, { profileDir, platform });
+
+  if (!waitForLogin) {
+    const header = openRes.opened
+      ? `未检测到有效的 Slack 登录态，已在 Chrome 中打开登录页：\n  ${loginUrl}`
+      : `未检测到有效的 Slack 登录态，请使用平常的 Google Chrome 打开以下链接登录：\n  ${loginUrl}`;
+    const err = new Error(
+      `${header}\n` +
+        '请在 Chrome 中完成登录并进入目标工作区（看到频道列表），完成后重新运行同步命令。'
+    );
+    err.code = 'LOGIN_REQUIRED';
+    err.loginUrl = loginUrl;
+    err.openedInChrome = openRes.opened;
+    throw err;
+  }
+
+  if (openRes.opened) {
+    onStatus(`\n未检测到有效的 Slack 登录态，已在 Chrome 中打开登录页：\n  ${loginUrl}`);
+  } else {
+    onStatus(`\n未检测到有效的 Slack 登录态，请使用平常的 Google Chrome 打开以下链接登录：\n  ${loginUrl}`);
+  }
+  onStatus('请在 Chrome 中完成登录并进入目标工作区（看到频道列表），CLI 正在自动检测...');
+  onStatus('（登录完成后也可按回车立即检测，按 Ctrl+C 取消）');
+
+  const deadline = Date.now() + timeoutMs;
+  let wakeNow = null;
+  let stdinAttached = false;
+  const onStdinData = () => {
+    if (wakeNow) {
+      const fn = wakeNow;
+      wakeNow = null;
+      fn();
+    }
+  };
+
+  if (process.stdin.isTTY) {
+    stdinAttached = true;
+    process.stdin.resume();
+    process.stdin.on('data', onStdinData);
+  }
+
+  const sleepOrWake = (ms) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        wakeNow = null;
+        resolve();
+      }, ms);
+      wakeNow = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+
+  try {
+    while (Date.now() < deadline) {
+      await sleepOrWake(pollIntervalMs);
+      try {
+        const result = await extractImpl({
+          userDataDir,
+          profileQuery,
+          targetWorkspace,
+          targetChannel,
+          platform,
+          cachedSecrets,
+          skipPairs,
+          quiet: true,
+          onStatus,
+        });
+        return result;
+      } catch (err) {
+        if (!recoverableCodes.has(err.code)) {
+          throw err;
+        }
+      }
+    }
+  } finally {
+    if (stdinAttached) {
+      process.stdin.off('data', onStdinData);
+      process.stdin.pause();
+    }
+  }
+
+  throw new Error(
+    `等待 Chrome 登录超时（超过 ${Math.round(timeoutMs / 60000)} 分钟）。\n` +
+      `请在 Chrome 中确认已登录 ${loginUrl} 并进入工作区后，重新运行 \`slack2text login\`。`
+  );
 }
