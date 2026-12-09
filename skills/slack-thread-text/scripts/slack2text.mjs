@@ -4,7 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { stdin as input, stdout as output } from 'node:process';
-import { parseSlackUrl } from './lib/parse-url.mjs';
+import { parseChannelTarget, parseSlackUrl } from './lib/parse-url.mjs';
 import { DEFAULT_CONFIG_PATH, loadConfig, saveConfig } from './lib/config.mjs';
 import { SlackClient, isSlackAuthError } from './lib/slack-client.mjs';
 import { collectUserIds, formatThreadAsJson, formatThreadAsText } from './lib/format.mjs';
@@ -14,13 +14,14 @@ import {
 } from './lib/chrome-extract.mjs';
 
 function printHelp() {
-  console.log(`slack2text — 将 Slack 消息/线程链接转为包含发言人和全部回复的纯文本，并支持回复线程
+  console.log(`slack2text — 将 Slack 消息/线程链接转为包含发言人和全部回复的纯文本，并支持发消息与回复线程
 
 用法:
   slack2text login [--profile <name>]           从本机 Chrome 自动同步凭据（未登录时自动打开登录页等待）
   slack2text login --cdp [port]                 通过 Chrome 调试端口提取（推荐 Windows Chrome 127+）
   slack2text <slack-url> [选项]                 拉取链接对应的主消息与全部线程回复
   echo "<slack-url>" | slack2text               从 stdin 管道读取链接
+  slack2text send <channel> -m "<text>"         在指定频道发送消息（支持频道链接、频道 ID 或 #频道名）
   slack2text reply <slack-url> -m "<text>"      在指定消息/线程下发送回复
   echo "<text>" | slack2text reply <slack-url>  从 stdin 读取多行文本并回复到线程
 
@@ -30,7 +31,9 @@ function printHelp() {
   --open              未登录时在平常的 Chrome 打开登录页后立即返回（适合 Agent 引导登录）
   --no-browser        未登录或过期时不自动打开 Chrome 登录页等待
   --setup             手动粘贴配置 Slack Token / Cookie（保存到 ${DEFAULT_CONFIG_PATH}）
-  -m, --message <txt> 回复正文（用于 reply；未指定时从 stdin 读取）
+  -m, --message <txt> 消息/回复正文（用于 send / reply；未指定时从 stdin 读取）
+  --mention <target>  @ 指定用户/Bot/here/channel（可重复传入；支持姓名、用户名、邮箱或 User ID）
+  --dry-run           仅解析频道和 @ 对象并预览，不实际发送（用于 send / reply）
   --broadcast         回复时同时发送到频道（Also send to channel，用于 reply）
   -o, --out <file>    将结果同时保存到指定文件
   --json              以 JSON 格式输出
@@ -47,6 +50,8 @@ export function parseArgs(argv) {
     command: 'fetch',
     url: null,
     message: null,
+    mentions: [],
+    dryRun: false,
     broadcast: false,
     profile: null,
     cdpPort: null,
@@ -66,10 +71,18 @@ export function parseArgs(argv) {
       opts.command = 'login';
     } else if (arg === 'reply' && !opts.url && opts.command === 'fetch') {
       opts.command = 'reply';
+    } else if (arg === 'send' && !opts.url && opts.command === 'fetch') {
+      opts.command = 'send';
     } else if (arg === '-m' || arg === '--message') {
       const next = argv[++i];
-      if (next === undefined) throw new Error(`${arg} 需要指定回复内容`);
+      if (next === undefined) throw new Error(`${arg} 需要指定消息内容`);
       opts.message = next;
+    } else if (arg === '--mention' || arg === '--at') {
+      const next = argv[++i];
+      if (!next) throw new Error(`${arg} 需要指定要 @ 的用户名、邮箱或 User ID`);
+      opts.mentions.push(next);
+    } else if (arg === '--dry-run') {
+      opts.dryRun = true;
     } else if (arg === '--broadcast') {
       opts.broadcast = true;
     } else if (arg === '--profile') {
@@ -223,6 +236,68 @@ async function runSetup() {
   }
 }
 
+async function runSend(opts) {
+  if (!opts.url) {
+    throw new Error(
+      '请传入目标频道（频道链接、频道 ID 或 #频道名）。\n' +
+        '用法：slack2text send "https://<workspace>.slack.com/archives/C01234567" -m "你好" --mention "Alice"'
+    );
+  }
+
+  const text = opts.message !== null ? opts.message : await readStdinIfPiped();
+  if (!text || !text.trim()) {
+    throw new Error(
+      '请通过 -m "<text>" 或 stdin 传入消息内容。\n' +
+        '示例：slack2text send "#general" -m "你好"'
+    );
+  }
+
+  const target = parseChannelTarget(opts.url);
+  const { posted, channelName } = await withAutoAuthRecovery({
+    opts,
+    workspace: target.workspace,
+    channel: target.channelId,
+    action: async (client) => {
+      const result = await client.postMessage({
+        channel: target,
+        text,
+        mentions: opts.mentions,
+        dryRun: opts.dryRun,
+      });
+      const chName = await client.getChannelName(result.channel);
+      return { posted: result, channelName: chName };
+    },
+  });
+
+  if (opts.json) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: posted.dryRun,
+          channel: posted.channel,
+          channelName,
+          ts: posted.ts,
+          mentions: posted.mentions,
+          text: posted.text,
+        },
+        null,
+        2
+      ) + '\n'
+    );
+  } else if (posted.dryRun) {
+    const mentionSummary =
+      posted.mentions.length > 0
+        ? `\n  @对象: ${posted.mentions.map((m) => `${m.label} (${m.token})`).join(', ')}`
+        : '';
+    process.stdout.write(
+      `[Dry-run] 未实际发送\n  频道: ${channelName} (${posted.channel})${mentionSummary}\n  正文: ${posted.text}\n`
+    );
+  } else {
+    process.stdout.write(`✓ 已发送到 ${channelName} (${posted.channel})\n`);
+  }
+}
+
 async function runReply(opts) {
   if (!opts.url) {
     throw new Error(
@@ -250,8 +325,10 @@ async function runReply(opts) {
           channel: parsed.channel,
           threadTs: parsed.threadTs,
           text,
+          mentions: opts.mentions,
           broadcast: opts.broadcast,
           hasExplicitThreadTs: parsed.hasExplicitThreadTs,
+          dryRun: opts.dryRun,
         }),
         client.getChannelName(parsed.channel),
       ]),
@@ -262,16 +339,26 @@ async function runReply(opts) {
       JSON.stringify(
         {
           ok: true,
+          dryRun: posted.dryRun,
           channel: posted.channel,
           channelName,
           threadTs: posted.threadTs,
           ts: posted.ts,
           broadcast: posted.broadcast,
+          mentions: posted.mentions,
           text: posted.text,
         },
         null,
         2
       ) + '\n'
+    );
+  } else if (posted.dryRun) {
+    const mentionSummary =
+      posted.mentions.length > 0
+        ? `\n  @对象: ${posted.mentions.map((m) => `${m.label} (${m.token})`).join(', ')}`
+        : '';
+    process.stdout.write(
+      `[Dry-run] 未实际发送\n  频道: ${channelName} 线程 ${posted.threadTs}${mentionSummary}\n  正文: ${posted.text}\n`
     );
   } else {
     const mode = posted.broadcast ? '（已同步到频道）' : '';
@@ -289,6 +376,11 @@ export async function run(argv = process.argv.slice(2)) {
 
   if (opts.command === 'login') {
     await runLogin(opts);
+    return;
+  }
+
+  if (opts.command === 'send') {
+    await runSend(opts);
     return;
   }
 

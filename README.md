@@ -13,7 +13,7 @@
 
 ## 中文
 
-传入一个 Slack 消息或线程链接（在 Slack 中点击 **Copy link** 获得），拉取主消息及该线程下的全部回复（包含每条消息的发言人、时间、正文、`@人名` 还原、附件与文件），输出为纯文本或 JSON，并支持以当前账号身份回复指定线程。
+传入一个 Slack 消息或线程链接（在 Slack 中点击 **Copy link** 获得），拉取主消息及该线程下的全部回复（包含每条消息的发言人、时间、正文、`@人名` 还原、附件与文件），输出为纯文本或 JSON；同时支持以当前账号身份**回复指定线程**或**向指定频道发送消息并触发真实 `@人` / `@Bot` 提醒**。
 
 - 支持 **macOS** 和 **Windows**
 - 零外部依赖，仅需 **Node.js >= 22.5**（推荐 Node 24 LTS，使用内置 `fetch`、`WebSocket`、`node:sqlite`）
@@ -155,7 +155,14 @@ slack2text "https://your-workspace.slack.com/archives/C01234567/p171234567812345
 # 输出结构化 JSON（便于脚本或 AI 二次处理）
 slack2text "https://your-workspace.slack.com/archives/C01234567/p1712345678123456" --json
 
-# 回复该消息/线程（以当前登录账号身份发送）
+# 在指定频道发送消息（支持频道链接、频道 ID 或 #频道名；可用 --mention 触发真实 @提醒，支持真人、Bot、here/channel）
+slack2text send "https://your-workspace.slack.com/archives/C01234567" --mention "Alice" -m "帮忙看下这个发布问题"
+slack2text send "#general" --mention "Release Bot" -m "你好"
+
+# 先用 --dry-run 预览解析出的频道 ID 和 <@USER_ID>，确认无误后再去掉 --dry-run 发送
+slack2text send "#general" --mention "Alice" -m "你好" --dry-run
+
+# 回复该消息/线程（以当前登录账号身份发送，同样支持 --mention 和 --dry-run）
 slack2text reply "https://your-workspace.slack.com/archives/C01234567/p1712345678123456" -m "已收到，正在处理"
 
 # 通过 stdin 发送多行回复（可加 --broadcast 同时发送到频道，或 --json 输出结果）
@@ -234,7 +241,7 @@ npm test
 
 ## English
 
-Pass a copied Slack message or thread URL (via **Copy link** in Slack) to fetch the parent message and all thread replies — with resolved author names, timestamps, `@mentions`, attachments, and file links — as plain text or JSON, and optionally post replies back to the thread.
+Pass a copied Slack message or thread URL (via **Copy link** in Slack) to fetch the parent message and all thread replies — with resolved author names, timestamps, `@mentions`, attachments, and file links — as plain text or JSON, and optionally **reply to threads** or **send channel messages with real `@user` / `@bot` mentions**.
 
 - Supports **macOS** and **Windows**
 - **Zero external dependencies**, requires only **Node.js >= 22.5** (Node 24 LTS recommended; uses built-in `fetch`, `WebSocket`, `node:sqlite`)
@@ -358,7 +365,14 @@ slack2text "https://your-workspace.slack.com/archives/C01234567/p171234567812345
 # Output structured JSON
 slack2text "https://your-workspace.slack.com/archives/C01234567/p1712345678123456" --json
 
-# Post a reply to the thread as your logged-in account
+# Send a message to a channel (by channel URL, channel ID, or #channel-name; --mention resolves real users, bots, or here/channel)
+slack2text send "https://your-workspace.slack.com/archives/C01234567" --mention "Alice" -m "Please take a look at this release"
+slack2text send "#general" --mention "Release Bot" -m "Hello"
+
+# Preview resolved channel ID and <@USER_ID> mentions without sending
+slack2text send "#general" --mention "Alice" -m "Hello" --dry-run
+
+# Post a reply to the thread as your logged-in account (also supports --mention and --dry-run)
 slack2text reply "https://your-workspace.slack.com/archives/C01234567/p1712345678123456" -m "Got it, looking into this now."
 
 # Multi-line reply via stdin (optional: --broadcast to also send to channel, --json for JSON output)

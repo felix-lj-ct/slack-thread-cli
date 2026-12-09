@@ -94,3 +94,80 @@ export function parseSlackUrl(input) {
       '请在 Slack 消息右上角点击「Copy link」后再试。'
   );
 }
+
+/**
+ * Parse a Slack channel target:
+ * - https://<workspace>.slack.com/archives/<CHANNEL>[/p...]
+ * - https://app.slack.com/client/<TEAM>/<CHANNEL>[/...]
+ * - Channel ID: C0ATZ89PRL1 / G... / D...
+ * - Channel name: #cookbook-dev-assistant or cookbook-dev-assistant
+ */
+export function parseChannelTarget(input) {
+  if (!input || typeof input !== 'string' || !input.trim()) {
+    throw new Error(
+      '请传入目标频道（频道链接、频道 ID 或 #频道名）。\n' +
+        '示例：https://<workspace>.slack.com/archives/C01234567 或 #general'
+    );
+  }
+
+  const trimmed = input.trim();
+  const rawUrl = extractSlackUrl(trimmed);
+  if (rawUrl) {
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      throw new Error(`无法解析频道链接：${rawUrl}`);
+    }
+
+    const host = url.hostname.toLowerCase();
+    const workspace =
+      host.endsWith('.slack.com') && host !== 'app.slack.com'
+        ? host.slice(0, -'.slack.com'.length)
+        : null;
+
+    const archiveMatch = url.pathname.match(/^\/archives\/([A-Z0-9]+)(?:\/.*)?$/i);
+    if (archiveMatch) {
+      const cid = url.searchParams.get('cid');
+      return {
+        channelId: cid && /^[A-Z0-9]+$/i.test(cid) ? cid : archiveMatch[1],
+        channelName: null,
+        workspace,
+        rawInput: trimmed,
+      };
+    }
+
+    const clientMatch = url.pathname.match(/^\/client\/[A-Z0-9]+\/([A-Z0-9]+)(?:\/.*)?$/i);
+    if (clientMatch) {
+      return {
+        channelId: clientMatch[1],
+        channelName: null,
+        workspace,
+        rawInput: trimmed,
+      };
+    }
+
+    throw new Error(`无法从链接中识别频道 ID：${rawUrl}`);
+  }
+
+  if (/^[CGD][A-Z0-9]{8,}$/i.test(trimmed)) {
+    return {
+      channelId: trimmed.toUpperCase(),
+      channelName: null,
+      workspace: null,
+      rawInput: trimmed,
+    };
+  }
+
+  const cleanName = trimmed.replace(/^#/, '').trim();
+  if (!cleanName || /\s/.test(cleanName)) {
+    throw new Error(`无效的频道标识：${trimmed}`);
+  }
+
+  return {
+    channelId: null,
+    channelName: cleanName.toLowerCase(),
+    workspace: null,
+    rawInput: trimmed,
+  };
+}

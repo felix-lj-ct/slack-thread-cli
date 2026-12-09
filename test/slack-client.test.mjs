@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SlackClient } from '../src/slack-client.mjs';
 import { loadConfig, normalizeCookie, saveConfig } from '../src/config.mjs';
+import { parseChannelTarget } from '../src/parse-url.mjs';
 import { parseArgs } from '../bin/slack2text.mjs';
 
 test('SlackClient handles pagination, cookie header, and reply-to-parent redirect', async () => {
@@ -208,4 +209,160 @@ test('parseArgs parses reply subcommand and flags', () => {
   assert.equal(opts.message, 'hello');
   assert.equal(opts.broadcast, true);
   assert.equal(opts.json, true);
+});
+
+test('parseArgs parses send subcommand with repeated --mention and --dry-run', () => {
+  const opts = parseArgs([
+    'send',
+    '#eng-alerts',
+    '--mention',
+    'Alice',
+    '--at',
+    'Release Bot',
+    '-m',
+    '你好',
+    '--dry-run',
+    '--json',
+  ]);
+  assert.equal(opts.command, 'send');
+  assert.equal(opts.url, '#eng-alerts');
+  assert.deepEqual(opts.mentions, ['Alice', 'Release Bot']);
+  assert.equal(opts.message, '你好');
+  assert.equal(opts.dryRun, true);
+  assert.equal(opts.json, true);
+});
+
+test('parseChannelTarget handles archive URL, client URL, ID, and #name', () => {
+  assert.deepEqual(
+    parseChannelTarget('https://acme.enterprise.slack.com/archives/C0123456789'),
+    {
+      channelId: 'C0123456789',
+      channelName: null,
+      workspace: 'acme.enterprise',
+      rawInput: 'https://acme.enterprise.slack.com/archives/C0123456789',
+    }
+  );
+  assert.equal(
+    parseChannelTarget('https://app.slack.com/client/E123/C0123456789').channelId,
+    'C0123456789'
+  );
+  assert.equal(parseChannelTarget('C0123456789').channelId, 'C0123456789');
+  assert.deepEqual(parseChannelTarget('#eng-alerts'), {
+    channelId: null,
+    channelName: 'eng-alerts',
+    workspace: null,
+    rawInput: '#eng-alerts',
+  });
+});
+
+test('SlackClient.postMessage resolves #channel via userBoot and @mentions via edgeapi (humans + bots)', async () => {
+  const calls = [];
+  const fetchImpl = async (urlStr, init) => {
+    calls.push({ url: urlStr, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+
+    if (urlStr.includes('/api/client.userBoot')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          channels: [{ id: 'C0123456789', name: 'eng-alerts', is_private: true }],
+        })
+      );
+    }
+    if (urlStr.includes('/api/auth.test')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          enterprise_id: 'E0123456789',
+          team_id: 'E0123456789',
+          team: 'Acme Corp',
+        })
+      );
+    }
+    if (urlStr.startsWith('https://edgeapi.slack.com/cache/E0123456789/users/search')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.filter, 'everyone');
+      assert.deepEqual(body.channels, ['C0123456789']);
+      if (body.query === 'Release Bot') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            results: [
+              {
+                id: 'U0987654321',
+                name: 'release_bot',
+                real_name: 'Release Bot',
+                is_bot: true,
+                profile: { display_name: '' },
+              },
+            ],
+          })
+        );
+      }
+      if (body.query === 'Ambiguous') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            results: [
+              { id: 'U1', name: 'amb1', real_name: 'Ambiguous One', profile: {} },
+              { id: 'U2', name: 'amb2', real_name: 'Ambiguous Two', profile: {} },
+            ],
+          })
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, results: [] }));
+    }
+    if (urlStr.includes('/api/chat.postMessage')) {
+      const body = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          channel: body.channel,
+          ts: '1700000100.000000',
+          message: { text: body.text },
+        })
+      );
+    }
+    throw new Error(`Unexpected call: ${urlStr}`);
+  };
+
+  const client = new SlackClient({
+    token: 'xoxc-test-token',
+    cookie: 'd=xoxd-test-cookie',
+    fetchImpl,
+  });
+
+  // Dry-run does not call chat.postMessage
+  const dry = await client.postMessage({
+    channel: parseChannelTarget('#eng-alerts'),
+    text: '你好',
+    mentions: ['Release Bot', 'here'],
+    dryRun: true,
+  });
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.channel, 'C0123456789');
+  assert.equal(dry.text, '<@U0987654321> <!here> 你好');
+  assert.equal(calls.some((c) => c.url.includes('chat.postMessage')), false);
+
+  // Actual send posts formatted mentions
+  const sent = await client.postMessage({
+    channel: parseChannelTarget('#eng-alerts'),
+    text: '你好',
+    mentions: ['Release Bot'],
+  });
+  assert.equal(sent.dryRun, false);
+  assert.equal(sent.channel, 'C0123456789');
+  assert.equal(sent.text, '<@U0987654321> 你好');
+  const postCall = calls.find((c) => c.url.includes('chat.postMessage'));
+  assert.deepEqual(postCall.body, { channel: 'C0123456789', text: '<@U0987654321> 你好' });
+
+  // Ambiguous mention fails safely without posting
+  await assert.rejects(
+    () =>
+      client.postMessage({
+        channel: { channelId: 'C0123456789' },
+        text: 'hi',
+        mentions: ['Ambiguous'],
+      }),
+    /匹配到多个用户/
+  );
 });
